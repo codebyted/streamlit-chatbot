@@ -1,4 +1,8 @@
-from chatbotv5 import calculate_confidence, chunk_text, clean_text
+from types import SimpleNamespace
+
+import chromadb
+
+from chatbotv5 import calculate_confidence, chunk_text, clean_text, create_vector_database
 
 
 def test_chunk_text_uses_overlap_and_stops_at_the_end():
@@ -54,3 +58,45 @@ def test_generate_response_calls_the_chat_api_correctly():
     answer = generate_response("Can I live on campus?", chunks, client, "gpt-4o-mini")
 
     assert answer == "According to page 3, yes."
+
+
+class FakeEmbeddings:
+    def __init__(self, fail: bool):
+        self.fail = fail
+
+    def create(self, input, model):
+        if self.fail:
+            raise RuntimeError("Incorrect API key provided")
+        return SimpleNamespace(data=[SimpleNamespace(embedding=[1.0, float(len(t)), 0.5]) for t in input])
+
+
+class FakeClient:
+    def __init__(self, fail: bool = False):
+        self.embeddings = FakeEmbeddings(fail)
+
+
+def make_chunks(n_words: int):
+    return chunk_text(" ".join(f"w{i}" for i in range(n_words)), chunk_size=100, overlap=0)
+
+
+def test_failed_embeddings_leave_no_index_behind(tmp_path):
+    _, collection = create_vector_database(
+        make_chunks(300), FakeClient(fail=True), "text-embedding-3-small", "session-a",
+        persist_dir=str(tmp_path),
+    )
+
+    assert collection is None  # the app used to report "Index built successfully!"
+    assert len(chromadb.PersistentClient(path=str(tmp_path)).list_collections()) == 0
+
+
+def test_a_new_session_does_not_replace_another_sessions_index(tmp_path):
+    _, first = create_vector_database(
+        make_chunks(200), FakeClient(), "text-embedding-3-small", "session-a",
+        persist_dir=str(tmp_path),
+    )
+    create_vector_database(
+        make_chunks(300), FakeClient(), "text-embedding-3-small", "session-b",
+        persist_dir=str(tmp_path),
+    )
+
+    assert first.count() == 2

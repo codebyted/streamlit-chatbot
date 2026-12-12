@@ -24,6 +24,9 @@ def init_session_state():
         'doc_stats': {},
         'chroma_client': None,
         'collection': None,
+        # One collection per browser session, so two visitors building an
+        # index at the same time do not delete each other's
+        'collection_name': f"documents-{uuid.uuid4().hex[:12]}",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -145,7 +148,8 @@ def get_embeddings_batch(texts: List[str], client, model: str = "text-embedding-
         st.error(f"Embedding error: {str(e)}")
         return []
 
-def create_vector_database(chunks: List[Dict], client, embedding_model: str, persist_dir: str = "chroma_db"):
+def create_vector_database(chunks: List[Dict], client, embedding_model: str,
+                           collection_name: str, persist_dir: str = "chroma_db"):
     """
     Create ChromaDB vector database
     """
@@ -155,13 +159,13 @@ def create_vector_database(chunks: List[Dict], client, embedding_model: str, per
 
         # Delete old collection if exists
         try:
-            chroma_client.delete_collection("documents")
+            chroma_client.delete_collection(collection_name)
         except Exception:
             pass
 
         # Create new collection
         collection = chroma_client.create_collection(
-            name="documents",
+            name=collection_name,
             metadata={"description": "Document chunks with embeddings"}
         )
 
@@ -182,7 +186,12 @@ def create_vector_database(chunks: List[Dict], client, embedding_model: str, per
             embeddings = get_embeddings_batch(batch_texts, client, embedding_model)
 
             if not embeddings:
-                continue
+                # get_embeddings_batch has shown the error. Stop here: an index
+                # missing part of the document would still look ready.
+                chroma_client.delete_collection(collection_name)
+                progress_bar.empty()
+                status_text.empty()
+                return None, None
 
             # Add to collection
             collection.add(
@@ -378,7 +387,8 @@ def main():
                         # Create vector database
                         with st.spinner("Building vector database..."):
                             chroma_client, collection = create_vector_database(
-                                chunks, client, embedding_model
+                                chunks, client, embedding_model,
+                                st.session_state.collection_name,
                             )
 
                         if collection:
