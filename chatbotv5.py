@@ -3,44 +3,34 @@ Full RAG Chatbot with PDF Processing, OCR, ChromaDB, and OpenAI
 Implements complete Retrieval-Augmented Generation pipeline
 """
 
-import streamlit as st
-import PyPDF2
-import pytesseract
-from pdf2image import convert_from_bytes
-from PIL import Image
-import io
-import os
 import re
 import uuid
 from typing import List, Dict, Tuple
+
 import chromadb
-from chromadb.config import Settings
-import openai
+import pytesseract
+import streamlit as st
 from openai import OpenAI
-import numpy as np
-from datetime import datetime
-from streamlit_jupyter import run_streamlit_in_jupyter
+from pdf2image import convert_from_bytes
+from pypdf import PdfReader
 
 # ==================== CONFIGURATION ====================
 
-st.set_page_config(
-    page_title="RAG Document Assistant",
-    page_icon="📚",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
-# Initialize session state
-if 'messages' not in st.session_state:
-    st.session_state.messages = []
-if 'index_built' not in st.session_state:
-    st.session_state.index_built = False
-if 'doc_stats' not in st.session_state:
-    st.session_state.doc_stats = {}
-if 'chroma_client' not in st.session_state:
-    st.session_state.chroma_client = None
-if 'collection' not in st.session_state:
-    st.session_state.collection = None
+def init_session_state():
+    """Create the session keys the app relies on (safe to call on every rerun)."""
+    defaults = {
+        'messages': [],
+        'index_built': False,
+        'doc_stats': {},
+        'chroma_client': None,
+        'collection': None,
+        # One collection per browser session, so two visitors building an
+        # index at the same time do not delete each other's
+        'collection_name': f"documents-{uuid.uuid4().hex[:12]}",
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
 
 # ==================== HELPER FUNCTIONS ====================
 
@@ -51,12 +41,12 @@ def extract_text_from_pdf(pdf_file) -> Tuple[str, int, bool]:
     """
     try:
         # Try text extraction first
-        pdf_reader = PyPDF2.PdfReader(pdf_file)
+        pdf_reader = PdfReader(pdf_file)
         num_pages = len(pdf_reader.pages)
         text = ""
 
         for page in pdf_reader.pages:
-            page_text = page.extract_text()
+            page_text = page.extract_text() or ""
             text += page_text + "\n"
 
         # Check if extraction was successful (more than 20 chars per page average)
@@ -86,7 +76,7 @@ def extract_text_with_ocr(pdf_bytes: bytes, num_pages: int) -> str:
 
         for i, image in enumerate(images):
             # Update progress
-            progress_bar.progress((i + 1) / num_pages)
+            progress_bar.progress(min(1.0, (i + 1) / max(len(images), 1)))
 
             # OCR the image
             page_text = pytesseract.image_to_string(image)
@@ -116,6 +106,8 @@ def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[Di
     words = text.split()
     chunks = []
 
+    # The window must move forward, or overlap >= chunk_size loops forever.
+    step = max(1, chunk_size - overlap)
     start = 0
     chunk_id = 0
 
@@ -135,7 +127,9 @@ def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[Di
             'word_count': len(chunk_words)
         })
 
-        start += (chunk_size - overlap)
+        if end >= len(words):
+            break
+        start += step
         chunk_id += 1
 
     return chunks
@@ -154,7 +148,8 @@ def get_embeddings_batch(texts: List[str], client, model: str = "text-embedding-
         st.error(f"Embedding error: {str(e)}")
         return []
 
-def create_vector_database(chunks: List[Dict], client, embedding_model: str, persist_dir: str = "chroma_db"):
+def create_vector_database(chunks: List[Dict], client, embedding_model: str,
+                           collection_name: str, persist_dir: str = "chroma_db"):
     """
     Create ChromaDB vector database
     """
@@ -164,13 +159,13 @@ def create_vector_database(chunks: List[Dict], client, embedding_model: str, per
 
         # Delete old collection if exists
         try:
-            chroma_client.delete_collection("documents")
-        except:
+            chroma_client.delete_collection(collection_name)
+        except Exception:
             pass
 
         # Create new collection
         collection = chroma_client.create_collection(
-            name="documents",
+            name=collection_name,
             metadata={"description": "Document chunks with embeddings"}
         )
 
@@ -191,7 +186,12 @@ def create_vector_database(chunks: List[Dict], client, embedding_model: str, per
             embeddings = get_embeddings_batch(batch_texts, client, embedding_model)
 
             if not embeddings:
-                continue
+                # get_embeddings_batch has shown the error. Stop here: an index
+                # missing part of the document would still look ready.
+                chroma_client.delete_collection(collection_name)
+                progress_bar.empty()
+                status_text.empty()
+                return None, None
 
             # Add to collection
             collection.add(
@@ -205,7 +205,9 @@ def create_vector_database(chunks: List[Dict], client, embedding_model: str, per
                 } for chunk in batch]
             )
 
-            progress_bar.progress((i + batch_size) / len(chunks))
+            # Clamp: the last batch can be smaller than batch_size, and
+            # st.progress raises for values above 1.0.
+            progress_bar.progress(min(1.0, (i + batch_size) / len(chunks)))
 
         progress_bar.empty()
         status_text.empty()
@@ -222,7 +224,10 @@ def retrieve_relevant_chunks(query: str, collection, client, embedding_model: st
     """
     try:
         # Get query embedding
-        query_embedding = get_embeddings_batch([query], client, embedding_model)[0]
+        embeddings = get_embeddings_batch([query], client, embedding_model)
+        if not embeddings:
+            return []
+        query_embedding = embeddings[0]
 
         # Query collection
         results = collection.query(
@@ -284,7 +289,6 @@ RETRIEVED CONTEXT:
 
         # Generate response
         response = client.chat.completions.create(
-            input=query,
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -302,6 +306,14 @@ RETRIEVED CONTEXT:
 # ==================== MAIN APP ====================
 
 def main():
+    st.set_page_config(
+        page_title="RAG Document Assistant",
+        page_icon="📚",
+        layout="wide",
+        initial_sidebar_state="expanded"
+    )
+    init_session_state()
+
     st.title("📚 RAG Document Assistant")
     st.markdown("*Retrieval-Augmented Generation Chatbot for AIU Student Handbook*")
 
@@ -339,6 +351,9 @@ def main():
         st.subheader("Chunking Parameters")
         chunk_size = st.slider("Chunk Size (words)", 500, 2000, 1000, 100)
         overlap = st.slider("Overlap (words)", 0, 500, 200, 50)
+        if overlap >= chunk_size:
+            overlap = chunk_size // 2
+            st.caption(f"Overlap must be smaller than the chunk size; using {overlap} words.")
 
         # Retrieval parameters
         top_k = st.slider("Number of Chunks to Retrieve", 1, 10, 5)
@@ -372,7 +387,8 @@ def main():
                         # Create vector database
                         with st.spinner("Building vector database..."):
                             chroma_client, collection = create_vector_database(
-                                chunks, client, embedding_model
+                                chunks, client, embedding_model,
+                                st.session_state.collection_name,
                             )
 
                         if collection:
@@ -426,6 +442,8 @@ def main():
             st.session_state.messages = []
             st.session_state.index_built = False
             st.session_state.doc_stats = {}
+            st.session_state.chroma_client = None
+            st.session_state.collection = None
             st.rerun()
 
     # ==================== RIGHT COLUMN: Chat Interface ====================
@@ -440,7 +458,7 @@ def main():
         chat_container = st.container()
 
         with chat_container:
-            for message in st.session_state.messages:
+            for msg_index, message in enumerate(st.session_state.messages):
                 with st.chat_message(message["role"]):
                     st.markdown(message["content"])
 
@@ -456,6 +474,20 @@ def main():
 
                                 ---
                                 """)
+
+                    # Feedback buttons live in the history so they survive reruns
+                    if message["role"] == "assistant":
+                        feedback = message.get("feedback")
+                        if feedback:
+                            st.caption(f"Feedback recorded: {feedback}")
+                        else:
+                            col_a, col_b = st.columns(2)
+                            if col_a.button("✅ Correct", key=f"correct_{msg_index}"):
+                                message["feedback"] = "correct"
+                                st.rerun()
+                            if col_b.button("❌ Incorrect", key=f"incorrect_{msg_index}"):
+                                message["feedback"] = "incorrect"
+                                st.rerun()
 
         # Chat input
         if 'current_query' in st.session_state:
@@ -516,22 +548,9 @@ def main():
                         ---
                         """)
 
-                # Feedback buttons
-                col_a, col_b = st.columns(2)
-                with col_a:
-                    if st.button("✅ Correct", key=f"correct_{len(st.session_state.messages)}"):
-                        st.success("Thanks for your feedback!")
-                with col_b:
-                    if st.button("❌ Incorrect", key=f"incorrect_{len(st.session_state.messages)}"):
-                        st.info("Feedback recorded. We'll improve!")
-
+            # Rerun so the new answer is drawn from history, with its feedback buttons
             st.rerun()
 
 
-
 if __name__ == "__main__":
-    # Check if running in a Jupyter environment
-    if os.getenv("COLAB_JUPYTER_SERVER_ROOT") or os.getenv("JPY_SESSION_NAME") or os.getenv("VSCODE_CWD"):
-        run_streamlit_in_jupyter(main)
-    else:
-        main()
+    main()
